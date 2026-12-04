@@ -12,7 +12,16 @@
 //   node scripts/run-full.mjs --project smoke --files a.yaml,b.yaml   # 只跑指定文件（串行）
 //   node scripts/run-full.mjs --project smoke --json          # 每次运行输出一行 JSON 事件，供服务端读日志
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  rmdirSync,
+  statSync,
+} from 'node:fs';
 import { join, resolve } from 'node:path';
 
 const args = process.argv.slice(2);
@@ -95,20 +104,49 @@ function listGames() {
 
 // Midscene 每执行一次命令就产生一个运行目录（runId 为该目录名）。
 // 跑前记下已有目录、跑后对比新增，就能准确知道"这次产生了哪几条运行"，不用猜时间窗口。
+//
+// 但多设备并行时必须独占目录：两个进程都对着共用的 test-results 做快照/差集，
+// 会互相把对方新建的目录算成自己的。所以每次运行写进自己的 pending 目录，
+// 差集在自己目录里做，跑完再整体搬回 test-results（ingest 只认那里）。
 const RESULT_DIR = resolve(projectRoot, '.midscene/test-results');
+const PENDING_DIR = resolve(
+  projectRoot,
+  '.midscene',
+  `test-results.pending-${process.pid}-${Date.now()}`,
+);
+// 进程被强杀（超时 taskkill）时 pending 目录会留下，超过这个年龄的视作孤儿
+const PENDING_STALE_MS = 2 * 60 * 60 * 1000;
 
-function listRunDirs() {
-  if (!existsSync(RESULT_DIR)) return new Set();
+/** 清掉之前被强杀留下的 pending 目录：单次任务最长 30 分钟，2 小时前的肯定没人用了。 */
+function sweepStalePending() {
+  const base = resolve(projectRoot, '.midscene');
+  if (!existsSync(base)) return;
+  const now = Date.now();
+  for (const entry of readdirSync(base, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !entry.name.startsWith('test-results.pending-')) continue;
+    const full = join(base, entry.name);
+    try {
+      if (now - statSync(full).mtimeMs < PENDING_STALE_MS) continue;
+      rmSync(full, { recursive: true, force: true });
+      log(`--- 清理超时的临时结果目录 ${entry.name}`);
+    } catch {
+      // 清理失败不影响主流程
+    }
+  }
+}
+
+function listRunDirs(dir = RESULT_DIR) {
+  if (!existsSync(dir)) return new Set();
   return new Set(
-    readdirSync(RESULT_DIR, { withFileTypes: true })
+    readdirSync(dir, { withFileTypes: true })
       .filter((entry) => entry.isDirectory())
       .map((entry) => entry.name),
   );
 }
 
-function readRunMeta(dirName) {
+function readRunMeta(dirName, dir = RESULT_DIR) {
   try {
-    const summary = JSON.parse(readFileSync(join(RESULT_DIR, dirName, 'summary.json'), 'utf8'));
+    const summary = JSON.parse(readFileSync(join(dir, dirName, 'summary.json'), 'utf8'));
     return {
       run_id: summary.runId || dirName,
       status: summary.status || null,
@@ -121,13 +159,14 @@ function readRunMeta(dirName) {
   }
 }
 
-// 把"跑完之后新冒出来的运行目录"逐个作为 run 事件报告出去
+// 把"跑完之后新冒出来的运行目录"逐个作为 run 事件报告出去。
+// 只看本次独占的 pending 目录，并行的另一个进程写不到这里。
 function reportNewRuns(seen, file) {
-  const current = listRunDirs();
+  const current = listRunDirs(PENDING_DIR);
   for (const dirName of current) {
     if (seen.has(dirName)) continue;
     seen.add(dirName);
-    const meta = readRunMeta(dirName);
+    const meta = readRunMeta(dirName, PENDING_DIR);
     emit({ type: 'run', file, ...meta });
     log(
       '--- 产生运行 ' +
@@ -137,6 +176,35 @@ function reportNewRuns(seen, file) {
         (meta.status ?? 'unknown'),
     );
   }
+}
+
+/** 把 pending 目录里的运行搬进 test-results，随后入库/清理才能看见它们。 */
+function publishNewRuns() {
+  if (!existsSync(PENDING_DIR)) return;
+  const pending = listRunDirs(PENDING_DIR);
+  if (pending.size > 0 && !existsSync(RESULT_DIR)) {
+    mkdirSync(RESULT_DIR, { recursive: true });
+  }
+  let moved = 0;
+  for (const dirName of pending) {
+    const target = join(RESULT_DIR, dirName);
+    if (existsSync(target)) {
+      log(`--- 跳过已存在的运行目录 ${dirName}`);
+      continue;
+    }
+    try {
+      renameSync(join(PENDING_DIR, dirName), target);
+      moved += 1;
+    } catch (error) {
+      log(`--- 归位运行目录失败 ${dirName}：${error.message}`);
+    }
+  }
+  try {
+    rmdirSync(PENDING_DIR);
+  } catch {
+    // 目录非空或已被移除都不影响后续步骤
+  }
+  if (moved > 0) log(`--- 已归位 ${moved} 个运行目录`);
 }
 
 // 交互模式：保持原有行为（输出直接继承终端，进度条/颜色都不受影响）
@@ -213,7 +281,10 @@ async function step(label, command, commandArgs) {
 }
 
 async function main() {
-  const seenRuns = listRunDirs();
+  sweepStalePending();
+  // 本次独占的 pending 目录由下面的测试步骤创建，此刻必然还不存在，
+  // 所以"已报告过的运行"从空集开始就是准确的。
+  const seenRuns = new Set();
   const onlyArgs = game ? ['--only', `games/${game}`] : [];
   let testOk = true;
   if (!skipTest) {
@@ -246,6 +317,8 @@ async function main() {
           project,
           '--config',
           CONFIG_PATH,
+          '--result-dir',
+          PENDING_DIR,
         ]);
         testOk = testOk && ok;
         reportNewRuns(seenRuns, file);
@@ -254,10 +327,12 @@ async function main() {
       testOk = await step(
         `2/4 跑测试（project=${project}${game ? `，game=${game}` : ''}）`,
         process.execPath,
-        [MIDSCENE_BIN, '--project', project, ...onlyArgs],
+        [MIDSCENE_BIN, '--project', project, ...onlyArgs, '--result-dir', PENDING_DIR],
       );
       reportNewRuns(seenRuns, null);
     }
+    // 测试产物先归位：入库、清理、看板都只认 .midscene/test-results
+    publishNewRuns();
   } else {
     log('跳过测试（--skip-test）');
   }
