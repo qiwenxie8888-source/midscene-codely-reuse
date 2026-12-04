@@ -19,12 +19,7 @@ const state = {
   flake: new Map(), // 「游戏|文件名」→ 稳定性统计（来自 /api/cases/flake）
   flakeWindow: 10,
   devices: [], // 当前连接的设备（只读展示）
-  jobId: null,
-  startedAt: null,
-  timer: null,
-  eventSource: null,
-  phaseLines: new Map(),
-  running: false,
+  runs: new Map(), // runId -> 运行卡片状态（并行时会有多个）
 };
 
 const el = (id) => document.getElementById(id);
@@ -52,11 +47,12 @@ async function api(path, options) {
 async function load() {
   // 用例列表用于渲染具体文件；游戏树用于渲染左侧渠道/游戏（含还没有任何用例的空游戏）；
   // flake 统计用于行内稳定性列与顶部提示条；设备列表只做状态展示
-  const [cases, tree, flake, devices] = await Promise.all([
+  const [cases, tree, flake, devices, tasks] = await Promise.all([
     api('/api/cases'),
     api('/api/game-tree'),
     api(`/api/cases/flake?last=${state.flakeWindow}`).catch(() => ({ items: [] })),
     api('/api/devices').catch(() => ({ devices: [] })),
+    api('/api/tasks').catch(() => ({ tasks: [] })),
   ]);
   state.items = cases.items || [];
   state.tree = tree.channels || [];
@@ -80,6 +76,23 @@ async function load() {
   if (!state.activeGame && requested && keys.has(requested)) state.activeGame = requested;
   if (!state.activeGame && games.length) state.activeGame = games[0].game_key;
   render();
+
+  // 刷新页面后恢复正在跑/排队的卡片：这些任务只存在服务端内存里
+  for (const job of tasks.tasks || []) restoreRun(job);
+}
+
+/** 从任务信息反推一个可读标题（刷新恢复时前端拿不到提交时传的标题）。 */
+function runTitleFromJob(job) {
+  const game = (job.game_key || '').split('/').pop() || '任务';
+  const file = (job.files || [])[0];
+  return file ? `${game} · ${file.split('/').pop()}` : `${game} · 整个套件`;
+}
+
+function restoreRun(job) {
+  if (state.runs.has(job.run_id)) return;
+  const run = createRunCard(job, runTitleFromJob(job));
+  if (job.status === 'queued') pollQueued(run);
+  else watch(run);
 }
 
 /** flake 统计按「游戏 + 文件名」索引：后端把单文件运行的历史路径归一成了裸文件名。 */
@@ -485,40 +498,127 @@ function flakeCell(item) {
 // ------------------------------------------------------------------ 运行
 
 async function startRun(payload, title) {
-  if (state.running) return;
   try {
     const job = await api('/api/runs', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    state.jobId = job.run_id;
-    state.running = true;
-    state.startedAt = Date.now();
-    state.phaseLines.clear();
-    el('result-panel').hidden = true;
-    el('run-panel').hidden = false;
-    el('log-lines').innerHTML = '';
-    el('run-title').textContent = '正在运行：' + title;
-    el('stop').disabled = false;
-    startTimer();
-    watch(job.run_id);
+    const run = createRunCard(job, title);
+    // 排队中的任务还没有 Runner，拿不到 SSE，先轮询到分配为止
+    if (job.status === 'queued') pollQueued(run);
+    else watch(run);
   } catch (error) {
     alert('启动失败：' + error.message);
   }
 }
 
-function startTimer() {
-  clearInterval(state.timer);
-  state.timer = setInterval(() => {
-    if (!state.startedAt) return;
-    const seconds = Math.floor((Date.now() - state.startedAt) / 1000);
-    el('run-elapsed').textContent = `已运行 ${Math.floor(seconds / 60)}分${String(seconds % 60).padStart(2, '0')}秒`;
-  }, 1000);
+/** 每个任务一张卡：并行时能同时看到多条进度，排队时显示等待原因。 */
+function createRunCard(job, title) {
+  const card = document.createElement('section');
+  card.className = 'log-box run-card';
+  card.dataset.run = job.run_id;
+  card.innerHTML = `
+    <div class="run-head">
+      <strong class="run-title"></strong>
+      <span class="hint run-device"></span>
+      <span class="spacer"></span>
+      <span class="hint run-elapsed"></span>
+      <button type="button" class="btn ghost run-stop">停止运行</button>
+    </div>
+    <div class="hint run-queue" hidden></div>
+    <div class="run-lines"></div>
+    <div class="run-result" hidden></div>
+  `;
+
+  const run = {
+    id: job.run_id,
+    title,
+    device: job.device || null,
+    status: job.status,
+    startedAt: null,
+    finished: false,
+    source: null,
+    poll: null,
+    phaseLines: new Map(),
+    card,
+  };
+  state.runs.set(job.run_id, run);
+  card.querySelector('.run-title').textContent = titleTextFor(job.status, title);
+  card.querySelector('.run-device').textContent = job.device ? deviceLabel(job.device) : '';
+  card.querySelector('.run-stop').addEventListener('click', () => confirmStop(run));
+  el('run-panels').appendChild(card);
+  updateQueueNote(run, job);
+  return run;
 }
 
-function appendLine(text, className) {
-  const box = el('log-lines');
+function deviceLabel(serial) {
+  const device = (state.devices || []).find((item) => item.serial === serial);
+  return device ? device.alias : serial;
+}
+
+/** 排队中的卡不能写"正在运行"，否则和下面的排队提示自相矛盾。 */
+function titleTextFor(status, title) {
+  if (status === 'queued') return `排队中：${title}`;
+  if (status === 'assigned' || status === 'running') return `正在运行：${title}`;
+  return title;
+}
+
+/** 排队原因要写清楚：等设备 / 等同一个游戏跑完 / 设备掉线重排。 */
+function updateQueueNote(run, job) {
+  const note = run.card.querySelector('.run-queue');
+  if (job.status !== 'queued') {
+    note.hidden = true;
+    return;
+  }
+  const game = (job.game_key || '').split('/').pop();
+  const reason =
+    job.wait_reason === 'game_locked' && game
+      ? `等待「${game}」在其它设备上跑完`
+      : '等待空闲设备';
+  const ahead = job.queue_position > 1 ? `（前面还有 ${job.queue_position - 1} 个）` : '';
+  note.hidden = false;
+  note.textContent = `排队中 · ${reason}${ahead}`;
+}
+
+function pollQueued(run) {
+  run.poll = setInterval(async () => {
+    try {
+      const job = await api(`/api/tasks/${run.id}`);
+      run.status = job.status;
+      updateQueueNote(run, job);
+      if (job.status === 'queued') return;
+      clearInterval(run.poll);
+      run.poll = null;
+      if (job.status === 'assigned' || job.status === 'running') {
+        run.card.querySelector('.run-title').textContent = titleTextFor(job.status, run.title);
+        if (job.device) {
+          run.device = job.device;
+          run.card.querySelector('.run-device').textContent = deviceLabel(job.device);
+        }
+        watch(run);
+        return;
+      }
+      // 还在排队就被取消：没有 SSE 可听，这里直接收尾
+      finish(run, { status: job.status, exit_code: job.exit_code ?? null, runs: job.runs || [] });
+    } catch {
+      // 查询失败就等下一轮，排队阶段不弹错误
+    }
+  }, 1500);
+}
+
+// 所有卡片共用一个计时器，避免每个任务各起一个 interval
+setInterval(() => {
+  for (const run of state.runs.values()) {
+    if (!run.startedAt || run.finished) continue;
+    const seconds = Math.floor((Date.now() - run.startedAt) / 1000);
+    run.card.querySelector('.run-elapsed').textContent =
+      `已运行 ${Math.floor(seconds / 60)}分${String(seconds % 60).padStart(2, '0')}秒`;
+  }
+}, 1000);
+
+function appendLine(run, text, className) {
+  const box = run.card.querySelector('.run-lines');
   const line = document.createElement('div');
   line.className = 'log-line';
   const span = document.createElement('span');
@@ -536,22 +636,31 @@ function phaseText(event) {
   return `${mark} ${event.phase} ${event.index}/${event.total}: ${event.node}${ms}`;
 }
 
-function watch(runId) {
-  if (state.eventSource) state.eventSource.close();
-  const source = new EventSource(`/api/runs/${runId}/events?from=0`);
-  state.eventSource = source;
+function watch(run) {
+  if (run.source) run.source.close();
+  const source = new EventSource(`/api/runs/${run.id}/events?from=0`);
+  run.source = source;
+  const card = run.card;
 
   source.addEventListener('state', (message) => {
     const data = JSON.parse(message.data);
-    if (data.note) appendLine('· ' + data.note, 'run');
-    if (data.status === 'queued') appendLine('· 已排队，等待前面的任务结束', 'run');
+    if (data.device) {
+      run.device = data.device;
+      card.querySelector('.run-device').textContent = deviceLabel(data.device);
+    }
+    if (data.status === 'running' && !run.startedAt) {
+      run.startedAt = Date.now();
+      run.status = 'running';
+      card.querySelector('.run-queue').hidden = true;
+    }
+    if (data.note) appendLine(run, '· ' + data.note, 'run');
   });
 
   source.addEventListener('step', (message) => {
     const data = JSON.parse(message.data);
-    if (data.status === 'running') appendLine(`● ${data.label}`, 'ctx');
-    else if (data.status === 'ok') appendLine(`  ✓ ${data.label} 完成`, 'ok');
-    else appendLine(`  ✗ ${data.label} 失败`, 'fail');
+    if (data.status === 'running') appendLine(run, `● ${data.label}`, 'ctx');
+    else if (data.status === 'ok') appendLine(run, `  ✓ ${data.label} 完成`, 'ok');
+    else appendLine(run, `  ✗ ${data.label} 失败`, 'fail');
   });
 
   source.addEventListener('context', (message) => {
@@ -561,7 +670,7 @@ function watch(runId) {
       data.kind === 'case'
         ? `[用例 ${data.index}/${data.total}] ${data.label}`
         : `[文件 ${data.index}/${data.total}] ${data.label}`;
-    appendLine(text, 'ctx');
+    appendLine(run, text, 'ctx');
   });
 
   source.addEventListener('phase', (message) => {
@@ -569,13 +678,13 @@ function watch(runId) {
     const key = `${data.phase}-${data.index}-${data.node}`;
     const indent = data.phase === 'step' ? 2 : 1;
     const text = '  '.repeat(indent) + phaseText(data);
-    if (state.phaseLines.has(key)) {
-      const node = state.phaseLines.get(key);
+    if (run.phaseLines.has(key)) {
+      const node = run.phaseLines.get(key);
       node.textContent = text;
       node.className = `indent${indent} ${data.status === 'ok' ? 'ok' : data.status === 'fail' ? 'fail' : ''}`;
       return;
     }
-    const box = el('log-lines');
+    const box = card.querySelector('.run-lines');
     const line = document.createElement('div');
     line.className = 'log-line';
     const span = document.createElement('span');
@@ -584,59 +693,72 @@ function watch(runId) {
     line.appendChild(span);
     const stick = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
     box.appendChild(line);
-    state.phaseLines.set(key, span);
+    run.phaseLines.set(key, span);
     if (stick) box.scrollTop = box.scrollHeight;
   });
 
   source.addEventListener('run', (message) => {
     const data = JSON.parse(message.data);
-    appendLine(`· 产生运行 ${data.run_id} status=${data.status || 'unknown'}`, 'run');
+    appendLine(run, `· 产生运行 ${data.run_id} status=${data.status || 'unknown'}`, 'run');
   });
 
-  source.addEventListener('done', (message) => finish(JSON.parse(message.data)));
+  source.addEventListener('done', (message) => finish(run, JSON.parse(message.data)));
 
   source.addEventListener('error', () => {
-    if (!state.running) source.close();
+    if (run.finished) source.close();
   });
 }
 
-async function finish(done) {
-  state.running = false;
-  clearInterval(state.timer);
-  state.startedAt = null;
-  el('stop').disabled = true;
-  if (state.eventSource) {
-    state.eventSource.close();
-    state.eventSource = null;
+async function finish(run, done) {
+  run.finished = true;
+  run.status = done.status;
+  if (run.source) {
+    run.source.close();
+    run.source = null;
   }
 
-  const statusText = done.status === 'passed' ? '通过' : done.status === 'cancelled' ? '已取消' : '失败';
+  const card = run.card;
+  const stop = card.querySelector('.run-stop');
+  if (stop) stop.disabled = true;
+  card.querySelector('.run-queue').hidden = true;
+
+  const statusText =
+    done.status === 'passed' ? '通过' : done.status === 'cancelled' ? '已取消' : '失败';
   const className = done.status === 'passed' ? 'ok' : done.status === 'cancelled' ? 'run' : 'fail';
-  appendLine(`● 任务结束：${statusText}（exit=${done.exit_code ?? '-'}）`, className);
+  // 结束后抬头不能再写"正在运行"
+  card.querySelector('.run-title').textContent = `已结束：${run.title}`;
+  const badge = document.createElement('span');
+  badge.className = `badge ${done.status === 'passed' ? 'ok' : done.status === 'cancelled' ? 'muted' : 'bad'}`;
+  badge.textContent = statusText;
+  const head = card.querySelector('.run-head');
+  head.insertBefore(badge, head.querySelector('.spacer'));
+  appendLine(run, `● 任务结束：${statusText}（exit=${done.exit_code ?? '-'}）`, className);
 
-  const runs = done.runs || [];
-  el('result-panel').hidden = false;
-  el('result-title').textContent = `本次运行结果（${runs.length} 条运行记录）`;
-  const rows = el('result-rows');
-  rows.innerHTML = '';
-  if (!runs.length) {
-    rows.innerHTML = '<div class="result-row"><span class="hint">本次没有产生运行记录（可能启动前就失败了）</span></div>';
+  const items = done.runs || [];
+  const result = card.querySelector('.run-result');
+  result.hidden = false;
+  result.innerHTML = `<div class="run-head"><strong>本次结果（${items.length} 条运行记录）</strong></div>`;
+  if (!items.length) {
+    const empty = document.createElement('div');
+    empty.className = 'result-row';
+    empty.innerHTML = '<span class="hint">本次没有产生运行记录（可能启动前就失败了）</span>';
+    result.appendChild(empty);
   }
 
-  for (const run of runs) {
+  for (const item of items) {
     const row = document.createElement('div');
     row.className = 'result-row';
     row.innerHTML =
-      (run.status === 'success'
+      (item.status === 'success'
         ? '<span class="msg ok">✓ 通过</span>'
-        : run.status === 'cancelled'
+        : item.status === 'cancelled'
           ? '<span class="msg">已取消</span>'
           : '<span class="msg err">✗ 失败</span>') +
-      `<span class="file">${run.run_id}</span>` +
-      `<span>${run.total != null ? `总 ${run.total} / 通过 ${run.passed} / 失败 ${run.failed}` : ''}</span>` +
+      `<span class="file">${item.run_id}</span>` +
+      `<span>${item.total != null ? `总 ${item.total} / 通过 ${item.passed} / 失败 ${item.failed}` : ''}</span>` +
       '<span style="flex:1"></span><a class="btn-mini" target="_blank">查看报告</a>';
-    rows.appendChild(row);
-    api(`/api/runs/${run.run_id}`)
+    result.appendChild(row);
+    api(`/api/runs/${item.run_id}`)
       .then((detail) => {
         const link = row.querySelector('a');
         if (detail.report_url) link.href = detail.report_url;
@@ -656,15 +778,28 @@ async function finish(done) {
   await load();
 }
 
-async function stopRun() {
-  if (!state.jobId) return;
-  el('stop').disabled = true;
+function confirmStop(run) {
+  const elapsed = run.card.querySelector('.run-elapsed').textContent || '';
+  confirmBox(
+    '确认停止这个任务？',
+    `「${run.title}」${elapsed ? `已${elapsed}` : ''}。<br /><br />` +
+      '停止会连 codely 子进程一起杀掉，已跑完的用例仍会保留记录（标记为"已取消"）。',
+    () => stopRun(run.id),
+    true,
+  );
+}
+
+async function stopRun(runId) {
+  const run = state.runs.get(runId);
+  if (!run) return;
+  const stop = run.card.querySelector('.run-stop');
+  if (stop) stop.disabled = true;
   try {
-    const result = await api(`/api/runs/${state.jobId}/cancel`, { method: 'POST' });
-    appendLine(`· 已请求停止（原状态 ${result.was}）`, 'run');
+    const result = await api(`/api/runs/${runId}/cancel`, { method: 'POST' });
+    appendLine(run, `· 已请求停止（原状态 ${result.was}）`, 'run');
   } catch (error) {
     alert('停止失败：' + error.message);
-    el('stop').disabled = false;
+    if (stop) stop.disabled = false;
   }
 }
 
@@ -1045,16 +1180,6 @@ document.addEventListener('click', async (event) => {
   const deleteGameKey = target.dataset.deleteGame;
   if (deleteGameKey) {
     confirmDeleteGame(deleteGameKey);
-    return;
-  }
-  if (target.id === 'stop') {
-    confirmBox(
-      '确认停止这次运行？',
-      `当前已运行 ${el('run-elapsed').textContent || ''}。<br /><br />` +
-        '停止会连 codely 子进程一起杀掉，已跑完的用例仍会保留记录（标记为"已取消"）。',
-      stopRun,
-      true,
-    );
     return;
   }
 

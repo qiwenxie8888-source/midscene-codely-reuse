@@ -92,6 +92,11 @@
       .toolbar { display: flex; align-items: center; gap: 10px; padding: 12px 18px; background: #f7f9fc; }
       .toolbar .spacer { flex: 1; }
       .log-box { background: #fff; border-radius: 12px; padding: 16px 18px; margin-bottom: 16px; }
+      /* 并行运行：每个任务一张卡 */
+      .run-card .run-lines { max-height: 280px; overflow: auto; }
+      .run-card .run-queue { margin: 0 0 8px; color: #a86500; }
+      .run-card .run-device { font-family: ui-monospace, Consolas, monospace; }
+      .run-card .run-result { border-top: 1px solid #eef1f5; margin-top: 10px; }
       .log-line { font-family: ui-monospace, Consolas, monospace; font-size: 14px; line-height: 1.7; white-space: pre-wrap; word-break: break-all; }
       .log-line .indent1 { padding-left: 18px; }
       .log-line .indent2 { padding-left: 36px; }
@@ -149,20 +154,8 @@
         <div class="main">
           <section id="suites"></section>
 
-          <section class="log-box" id="run-panel" hidden>
-            <div class="run-head">
-              <strong id="run-title">正在运行</strong>
-              <span class="spacer"></span>
-              <span class="hint" id="run-elapsed"></span>
-              <button id="stop" type="button" class="btn ghost">停止运行</button>
-            </div>
-            <div id="log-lines"></div>
-          </section>
-
-          <section class="result-box" id="result-panel" hidden>
-            <div class="run-head"><strong id="result-title">上次运行结果</strong></div>
-            <div id="result-rows"></div>
-          </section>
+          <!-- 并行运行：每个任务一张卡，由 cases.js 动态插入 -->
+          <section id="run-panels"></section>
         </div>
       </div>
     </div>

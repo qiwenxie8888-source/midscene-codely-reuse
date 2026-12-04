@@ -157,9 +157,22 @@ class DevicePool:
                         "game_key": (running or {}).get("game_key"),
                     }
                 )
+
+            # 排队中的任务 + 已分配到 Runner 的任务，前端刷新后靠它恢复卡片
+            jobs = [item.to_dict() for item in self._waiting]
+            for run_id, serial in self._run_owner.items():
+                runner = self._runners.get(serial)
+                task = runner.get(run_id) if runner else None
+                if task is None:
+                    continue
+                data = task.to_dict()
+                data["device"] = serial
+                jobs.append(data)
+
             return {
                 "devices": devices,
                 "waiting": [item.to_dict() for item in self._waiting],
+                "jobs": jobs,
                 "queue_depth": len(self._waiting),
                 "max_queue": self._max_queue,
                 "busy_games": dict(self._busy_games),

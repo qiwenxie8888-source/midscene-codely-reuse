@@ -303,7 +303,16 @@ class Runner:
 
         args = self._build_args(job)
         job.result_snapshot = self._snapshot_runs()
-        self._publish(job, "state", {"status": "running", "command": ["node", str(RUN_FULL), *args]})
+        self._publish(
+            job,
+            "state",
+            {
+                "status": "running",
+                "command": ["node", str(RUN_FULL), *args],
+                # 前端靠这个把任务显示到对应设备上
+                "device": self.device_serial,
+            },
+        )
 
         try:
             process = subprocess.Popen(

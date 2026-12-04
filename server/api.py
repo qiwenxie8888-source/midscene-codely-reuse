@@ -56,9 +56,20 @@ DB_PATH = PROJECT_ROOT / "server" / "data" / "smoke.db"
 # 设备池：每台设备一个 Runner，任务按空闲设备分配；没有设备时任务排队等待
 pool = DevicePool(discover_devices())
 
+DEVICE_CONFIG = PROJECT_ROOT / "server" / "data" / "devices.json"
+
 # 设备列表要频繁刷新，但 adb devices 有几十到上百毫秒开销，做 5 秒缓存
 _DEVICE_CACHE: dict[str, Any] = {"at": 0.0}
 _DEVICE_CACHE_TTL = 5.0
+
+
+def load_device_aliases() -> dict[str, dict]:
+    """读设备别名与测试号。文件不存在或格式坏了就退回用 serial 显示。"""
+    try:
+        data = json.loads(DEVICE_CONFIG.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def refresh_pool(force: bool = False) -> None:
@@ -67,7 +78,7 @@ def refresh_pool(force: bool = False) -> None:
 
     now = time.time()
     if force or now - _DEVICE_CACHE["at"] > _DEVICE_CACHE_TTL:
-        pool.refresh(discover_devices())
+        pool.refresh(discover_devices(load_device_aliases()))
         _DEVICE_CACHE["at"] = now
 REPORT_ROOT = (PROJECT_ROOT / "midscene_run" / "report").resolve()
 
@@ -1100,6 +1111,34 @@ def cancel_run(run_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=409, detail=str(error)) from error
     job = pool.get(run_id)
     return {"run_id": run_id, "was": was, "status": getattr(job, "status", "unknown")}
+
+
+@app.get("/api/tasks")
+def list_tasks(active_only: bool = Query(True)) -> dict[str, Any]:
+    """当前调度器里的任务。页面刷新后靠它恢复正在运行的卡片。"""
+    snapshot = pool.snapshot()
+    jobs = list(snapshot["jobs"])
+    if active_only:
+        jobs = [
+            job
+            for job in jobs
+            if job["status"] not in ("passed", "failed", "cancelled", "interrupted")
+        ]
+    jobs.sort(key=lambda job: job.get("created_at") or 0)
+    return {"tasks": jobs, "queue_depth": snapshot["queue_depth"]}
+
+
+@app.get("/api/tasks/{run_id}")
+def task_status(run_id: str) -> dict[str, Any]:
+    """内存任务状态：排队位置、分配到的设备、当前阶段。
+
+    与 /api/runs/{run_id}（历史运行明细）区分：这里查的是调度器里的任务，
+    排队阶段还没有真正产生运行记录，只能从这里拿。
+    """
+    job = pool.get(run_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"任务不存在：{run_id}")
+    return job.to_dict()
 
 
 if REPORT_ROOT.exists():
