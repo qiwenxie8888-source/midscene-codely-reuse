@@ -14,6 +14,8 @@ r"""清理 Midscene 运行产物（按 runId 整次删除 + 清理散落报告�
   5. 状态解析不出来的：保留
   C 类只在加 --purge-loose 时清理：内容已被 e2e 报告完整覆盖，可整批删除；
   共享截图按"是否仍被保留的报告引用"判定，没人引用才删。
+  两者都只清超过 --loose-min-age-minutes（默认 60）的文件：多设备并行时，
+  另一个任务正在写的中间报告和截图不能被当成垃圾删掉。
 
 安全：
   - 默认 dry-run，只打印清单和预计回收空间
@@ -24,6 +26,7 @@ r"""清理 Midscene 运行产物（按 runId 整次删除 + 清理散落报告�
   python server/clean_runs.py                                   # 预览 A/B 类
   python server/clean_runs.py --keep-passed 3 --keep-failed 3     # 预览，更激进
   python server/clean_runs.py --purge-loose                       # 额外预览 C 类
+  python server/clean_runs.py --purge-loose --loose-min-age-minutes 0   # 清全部（单机低峰用）
   python server/clean_runs.py --purge-loose --yes                 # 真删
 """
 from __future__ import annotations
@@ -33,6 +36,7 @@ import json
 import re
 import shutil
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -146,6 +150,17 @@ def _parse_time(value: str | None):
         return None
 
 
+def is_fresh(path: Path, cutoff: float) -> bool:
+    """比 cutoff（epoch 秒）新就算"可能还有人用"。
+
+    取不到 mtime 时按"新"处理：宁可少删，也不要把并行任务正在写的文件删掉。
+    """
+    try:
+        return path.stat().st_mtime > cutoff
+    except OSError:
+        return True
+
+
 def loose_report_files() -> list[Path]:
     """C 类：每次 AI 调用的中间报告，内容已被 e2e 报告覆盖，可整批删除。"""
     if not REPORT_ROOT.exists():
@@ -201,6 +216,12 @@ def main() -> int:
     parser.add_argument("--keep-failed", type=int, default=None, help="保留最近 N 次失败运行（默认不限）")
     parser.add_argument("--min-age-hours", type=int, default=24, help="小于该小时数的运行一律保留（默认 24）")
     parser.add_argument("--purge-loose", action="store_true", help="额外清理散落报告与无引用截图")
+    parser.add_argument(
+        "--loose-min-age-minutes",
+        type=int,
+        default=60,
+        help="散落报告与共享截图超过该分钟数才清理（默认 60：并行任务正在产出的文件不会被误删）",
+    )
     parser.add_argument("--yes", action="store_true", help="真正执行删除（默认只预览）")
     args = parser.parse_args()
 
@@ -231,14 +252,36 @@ def main() -> int:
     loose_files: list[Path] = []
     orphans: list[Path] = []
     if args.purge_loose:
-        loose_files = loose_report_files()
-        orphans = orphan_images(set(loose_files))
+        # 多设备并行时，另一个任务的中间报告还在写。只清超过阈值的老文件，
+        # 正在跑的产物由 mtime 挡在外面；拿不到 mtime 的也按"新"处理。
+        cutoff = time.time() - args.loose_min_age_minutes * 60
+        loose_candidates = loose_report_files()
+        loose_files = [f for f in loose_candidates if not is_fresh(f, cutoff)]
+        # 只有真正要删的报告才排除出"引用来源"：留下的老报告仍要护住它们的图
+        orphan_candidates = orphan_images(set(loose_files))
+        orphans = [f for f in orphan_candidates if not is_fresh(f, cutoff)]
         loose_size = sum(f.stat().st_size for f in loose_files)
         orphan_size = sum(f.stat().st_size for f in orphans)
         reclaimed += loose_size + orphan_size
+        loose_skipped = len(loose_candidates) - len(loose_files)
+        orphan_skipped = len(orphan_candidates) - len(orphans)
         print("")
-        print(f"散落报告：{len(loose_files)} 个文件，{human(loose_size)}")
-        print(f"无引用共享截图：{len(orphans)} 张，{human(orphan_size)}")
+        print(
+            f"散落报告：{len(loose_files)} 个文件，{human(loose_size)}"
+            + (
+                f"（另有 {loose_skipped} 个未满 {args.loose_min_age_minutes} 分钟，保留）"
+                if loose_skipped
+                else ""
+            )
+        )
+        print(
+            f"无引用共享截图：{len(orphans)} 张，{human(orphan_size)}"
+            + (
+                f"（另有 {orphan_skipped} 张未满 {args.loose_min_age_minutes} 分钟，保留）"
+                if orphan_skipped
+                else ""
+            )
+        )
 
     print("")
     print(f"预计回收：{human(reclaimed)}")
