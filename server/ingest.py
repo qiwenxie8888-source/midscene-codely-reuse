@@ -769,6 +769,17 @@ def ingest(
         conn.executescript(SCHEMA)
         ensure_columns(conn)
 
+    # 单文件模式解析不出归属时，优先沿用库里已有的结论。
+    # 否则每跑一条新用例都会把历史运行重算成"未关联游戏"。
+    known_games: dict[str, str] = {}
+    if conn is not None:
+        known_games = {
+            row[0]: row[1]
+            for row in conn.execute(
+                "SELECT run_id, games FROM runs WHERE games IS NOT NULL AND games != ''"
+            )
+        }
+
     ingested = skipped = 0
     discovered_games: set[str] = set()
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -783,7 +794,9 @@ def ingest(
             continue
 
         run, cases = parse_summary(
-            summary, run_dir, (fallback_games or {}).get(run_dir.name)
+            summary,
+            run_dir,
+            (fallback_games or {}).get(run_dir.name) or known_games.get(run_dir.name),
         )
         run["ingested_at"] = now
         discovered_games.update(
