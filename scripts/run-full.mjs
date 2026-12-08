@@ -163,6 +163,7 @@ function readRunMeta(dirName, dir = RESULT_DIR) {
 // 只看本次独占的 pending 目录，并行的另一个进程写不到这里。
 function reportNewRuns(seen, file) {
   const current = listRunDirs(PENDING_DIR);
+  const added = [];
   for (const dirName of current) {
     if (seen.has(dirName)) continue;
     seen.add(dirName);
@@ -175,6 +176,35 @@ function reportNewRuns(seen, file) {
         ' status=' +
         (meta.status ?? 'unknown'),
     );
+    added.push(meta);
+  }
+  return added;
+}
+
+// 发送飞书通知：独立子进程 + 超时 + 吞掉异常。
+// 这一步的成败不参与退出码——通知发不出去，测试结果该是什么还是什么。
+function notifyFeishu(runIds) {
+  log('');
+  log('=== 发送飞书通知 ===');
+  const script = resolve(projectRoot, 'server/notify.py');
+  try {
+    const result = spawnSync(python, [script, '--runs', runIds.join(',')], {
+      cwd: projectRoot,
+      timeout: 20000,
+      encoding: 'utf8',
+    });
+    if (result.error) {
+      log('通知未发送（不影响运行结果）：' + result.error.message);
+      return;
+    }
+    const out = (result.stdout || '').trim();
+    if (out) log(out);
+    if (result.status !== 0) {
+      const err = (result.stderr || '').trim();
+      log('通知未送达（不影响运行结果）' + (err ? '：' + err : ''));
+    }
+  } catch (error) {
+    log('通知发送异常（不影响运行结果）：' + error.message);
   }
 }
 
@@ -285,6 +315,8 @@ async function main() {
   // 本次独占的 pending 目录由下面的测试步骤创建，此刻必然还不存在，
   // 所以"已报告过的运行"从空集开始就是准确的。
   const seenRuns = new Set();
+  // 本次真正产生的运行，最后用来发飞书通知
+  const producedRuns = [];
   const onlyArgs = game ? ['--only', `games/${game}`] : [];
   let testOk = true;
   if (!skipTest) {
@@ -321,7 +353,7 @@ async function main() {
           PENDING_DIR,
         ]);
         testOk = testOk && ok;
-        reportNewRuns(seenRuns, file);
+        producedRuns.push(...reportNewRuns(seenRuns, file));
       }
     } else {
       testOk = await step(
@@ -329,7 +361,7 @@ async function main() {
         process.execPath,
         [MIDSCENE_BIN, '--project', project, ...onlyArgs, '--result-dir', PENDING_DIR],
       );
-      reportNewRuns(seenRuns, null);
+      producedRuns.push(...reportNewRuns(seenRuns, null));
     }
     // 测试产物先归位：入库、清理、看板都只认 .midscene/test-results
     publishNewRuns();
@@ -338,7 +370,13 @@ async function main() {
   }
 
   // 测试失败也继续入库：失败运行恰恰是最需要被记录和分析的
-  const ingestOk = await step('3/4 入库', python, [resolve(projectRoot, 'server/ingest.py')]);
+  // 单文件模式下 sourcePath 只剩文件名，同名用例跨游戏时反查不出，
+  // 把本次的游戏和 run_id 传给 ingest 做归属兜底
+  const ingestArgs = [resolve(projectRoot, 'server/ingest.py')];
+  if (game && producedRuns.length > 0) {
+    ingestArgs.push('--game', game, '--runs', producedRuns.map((item) => item.run_id).join(','));
+  }
+  const ingestOk = await step('3/4 入库', python, ingestArgs);
 
   // AI 判定默认不跑（会调模型、耗时且花额度），只有显式传 --attribute 才执行
   let attributeOk = true;
@@ -367,6 +405,16 @@ async function main() {
   // 正常结束时本来就会关会话，这里兜底清理异常退出留下的孤儿
   if (!skipTest) {
     await step('收尾 清理 codely 残留', process.execPath, [CODELY_CLEANUP]);
+  }
+
+  // 最后才发通知：此时结果已入库、清理已结束，消息里描述的是最终状态。
+  // 通知失败不影响下面的退出码。
+  if (producedRuns.length > 0) {
+    notifyFeishu(producedRuns.map((item) => item.run_id));
+  } else if (!skipTest) {
+    log('');
+    log('=== 发送飞书通知 ===');
+    log('本次没有产生运行记录，跳过通知');
   }
 
   log('');

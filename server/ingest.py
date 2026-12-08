@@ -487,7 +487,9 @@ def read_document_failure(
     return {}
 
 
-def parse_summary(summary: dict, run_dir: Path) -> tuple[dict, list[dict]]:
+def parse_summary(
+    summary: dict, run_dir: Path, fallback_game: str | None = None
+) -> tuple[dict, list[dict]]:
     stats = summary.get("summary") or {}
     projects = summary.get("projects") or []
 
@@ -509,6 +511,10 @@ def parse_summary(summary: dict, run_dir: Path) -> tuple[dict, list[dict]]:
         for case in project.get("cases") or []:
             source_path = (case.get("sourcePath") or "").lstrip("/")
             game_key, suite = classify(source_path)
+            # 单文件模式下 sourcePath 只剩文件名，同名文件跨游戏时反查不出，
+            # 由 run-full 把本次运行的 game_key 传进来兜底
+            if game_key is None and fallback_game:
+                game_key = fallback_game
             if not suite:
                 suite = project_name
             if game_key:
@@ -742,7 +748,14 @@ def restore_manual_causes(
     return restored
 
 
-def ingest(result_dir: Path, db_path: Path, dry_run: bool) -> int:
+def ingest(
+    result_dir: Path,
+    db_path: Path,
+    dry_run: bool,
+    fallback_games: dict[str, str] | None = None,
+) -> int:
+    """fallback_games：run_id → game_key。只给"本次跑出来的运行"用，
+    避免把别的游戏的运行也套上同一个游戏。"""
     summaries = sorted(result_dir.glob("*/summary.json"))
     if not summaries:
         print(f"没有找到 summary.json：{result_dir}")
@@ -769,7 +782,9 @@ def ingest(result_dir: Path, db_path: Path, dry_run: bool) -> int:
             skipped += 1
             continue
 
-        run, cases = parse_summary(summary, run_dir)
+        run, cases = parse_summary(
+            summary, run_dir, (fallback_games or {}).get(run_dir.name)
+        )
         run["ingested_at"] = now
         discovered_games.update(
             case["game_key"] for case in cases if case["game_key"]
@@ -872,6 +887,16 @@ def main() -> int:
     parser.add_argument("--db", type=Path, default=DEFAULT_DB, help="SQLite 文件路径")
     parser.add_argument("--dry-run", action="store_true", help="只打印统计，不写库")
     parser.add_argument(
+        "--game",
+        default="",
+        help="本次运行的游戏（渠道/游戏），只在 --runs 里生效，用于单文件模式的归属兜底",
+    )
+    parser.add_argument(
+        "--runs",
+        default="",
+        help="逗号分隔的 run_id，配合 --game 使用；不给则不做兜底",
+    )
+    parser.add_argument(
         "--mark-cancelled",
         default=None,
         help="把逗号分隔的 run_id 标记为已取消（取消运行后由 runner 调用）",
@@ -882,7 +907,21 @@ def main() -> int:
         count = mark_cancelled(args.db, ids)
         print(f"已标记 {count} 条运行为 cancelled")
         return 0
-    return ingest(args.result_dir, args.db, args.dry_run)
+
+    fallback_games: dict[str, str] = {}
+    if args.runs.strip():
+        # 支持 "id1,id2" + --game（本次运行同属一个游戏），
+        # 也支持 "id1=douyin/a,id2=douyin/b"（一次修多条历史运行）
+        for item in args.runs.split(","):
+            item = item.strip()
+            if not item:
+                continue
+            run_id, sep, game_key = item.partition("=")
+            if sep and game_key.strip():
+                fallback_games[run_id.strip()] = game_key.strip()
+            elif args.game.strip():
+                fallback_games[run_id.strip()] = args.game.strip()
+    return ingest(args.result_dir, args.db, args.dry_run, fallback_games)
 
 
 if __name__ == "__main__":
