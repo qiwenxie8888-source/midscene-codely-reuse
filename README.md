@@ -2,12 +2,15 @@
 
 基于 [Midscene Test](https://midscenejs.com/) 的 Android 小游戏自动化冒烟工程。
 
+支持多设备并行、失败自动归因、结果推送飞书；配套一个本地看板，用例可以直接在网页上管理、运行和查看结果。
+
 **和官方模板最大的区别：模型不走 OpenAI 兼容 API，而是用本机的 Codely CLI（ACP 协议）做推理。**
 配置错一个字都跑不起来，先读下面的「模型配置」。
 
 ## 环境要求
 
 - Node 20.19+ / 22.12+ / 24+
+- Python 3.11+（看板、入库、清理用；项目内建 `.venv` 安装 `server/requirements.txt`）
 - 本机已安装并登录 Codely CLI（`codely --version` 能输出、`--experimental-acp` 可用）
 - Android 真机已连接（`adb devices` 能看到设备）
 
@@ -46,14 +49,14 @@ pnpm exec midscene-test model verify
 | `pnpm cleanup:codely` | 清理强杀留下的孤儿 codely 进程 |
 | `pnpm dashboard` | 生成本地效果看板 |
 
-看板服务（只读 API + 页面）：
+看板服务（本地 API + 页面）：
 
 ```bash
-.venv/Scripts/python -m uvicorn server.api:app --reload --port 8000
-# http://127.0.0.1:8000/
+.venv/Scripts/python -m uvicorn server.api:app --port 8010
+# http://127.0.0.1:8010/
 ```
 
-跑完测试后需要入库才能在看板看到：
+用 `pnpm smoke:full` 跑完会自动入库；手工单独跑过测试时，补一次入库：
 
 ```bash
 .venv/Scripts/python server/ingest.py
@@ -61,11 +64,14 @@ pnpm exec midscene-test model verify
 
 ## 用例管理页
 
-`http://127.0.0.1:8000/cases` 直接管理磁盘上的 YAML 用例（不是数据库里的副本）：
+`http://127.0.0.1:8010/cases` 直接管理磁盘上的 YAML 用例（不是数据库里的副本）：
 
 - 左侧树：渠道 → 游戏（渠道可折叠），右侧只显示当前游戏的用例
 - 列表按套件分组，**没跑过的用例也会显示**（扫 `games/**/*.yaml`）
+- 每条用例显示**通过率**和 **flake 率**（相邻两次运行结果翻转的比例），按用例版本统计；改了用例没重跑会提示「用例已修改，待重跑」
+- 页顶列出「最近 10 次最不稳」的用例，点一下直接定位
 - 勾选跑（`--files`）或跑整个套件（`--project --only games/<渠道>/<游戏>`）；**全部勾选时自动改用整包模式**，复用会话快一倍
+- 多个任务并行时**每个任务一张卡片**：有设备立即开始，没有就显示「排队中 · 等待空闲设备」
 - 运行中显示步骤进度（`step 1/5: aiTap 11.9s`）+ 自动跟随，可随时停止（二次确认，会连同 codely 子进程一起杀）
 - 点任意用例可编辑原文：保存前校验语法与节点名，比对文件指纹防覆盖，旧版本自动备份到 `.backup/cases/edits/`
 - 新增用例生成空白骨架，删除会先备份到 `.backup/cases/deleted/`
@@ -91,19 +97,47 @@ pnpm sync-games
 
 | 接口 | 作用 |
 |---|---|
-| `POST /api/runs` | 起一次运行，body `{project, files: [], clean}`；`files` 为空则跑整个套件 |
+| `POST /api/runs` | 起一次运行，body `{project, files: [], game_key, clean}`；`files` 为空则跑该游戏整个套件 |
 | `GET /api/runs/{id}/events` | SSE 实时日志，`?from=<seq>` 可断线重连回放 |
 | `GET /api/runs/{id}/log` | 轮询式取日志（SSE 的兜底） |
 | `POST /api/runs/{id}/cancel` | 取消：排队中直接出队，运行中杀整棵进程树 |
+| `GET /api/tasks` | 当前活动任务（运行中 + 排队中） |
+| `GET /api/tasks/{id}` | 单个任务状态，含设备、当前步骤、产生的运行记录 |
+| `GET /api/devices` | 设备列表与占用状态 |
 
 ```bash
-curl -X POST http://127.0.0.1:8000/api/runs \
+curl -X POST http://127.0.0.1:8010/api/runs \
   -H 'Content-Type: application/json' \
-  -d '{"project":"smoke","files":["games/douyin/edge-space/smoke/02-inventory-open.yaml"]}'
+  -d '{"project":"smoke","game_key":"douyin/edge-space","files":["games/douyin/edge-space/smoke/02-inventory-open.yaml"]}'
 ```
 
-单执行槽：一台真机同时只跑一个任务，最多排队 3 个，再多返回 `409`。
+**多设备并行**：每台设备一个执行槽，任务按空闲设备分配；同一个游戏不会同时跑（全局游戏锁），避免抢账号和界面状态。
+没有空闲设备时进入队列，最多排队 3 个，再多返回 `409`。
+
 取消运行中的任务会连 `codely` 子进程一起杀掉（Windows 用 `taskkill /T`），不会留孤儿。
+
+## 飞书通知
+
+跑完自动把结果推送飞书群（可选）。在群里添加「自定义机器人」后，把地址和密钥写进 `.env`：
+
+```
+FEISHU_WEBHOOK=https://open.feishu.cn/open-apis/bot/v2/hook/xxx
+FEISHU_SECRET=xxx
+NOTIFY_ON=always        # always 每次都发；failure 只在失败时发
+```
+
+通知在 `run-full` 的最后一步执行：独立子进程、20 秒超时、异常全部吞掉，**不会影响测试结果和退出码**。
+
+```bash
+# 发一条假数据验证通路
+.venv/Scripts/python server/notify.py --test
+
+# 给某次运行补发
+.venv/Scripts/python server/notify.py --runs 20261208102632-9e0d6374
+
+# 只看卡片内容，不发送
+.venv/Scripts/python server/notify.py --test --dry-run
+```
 
 ## 目录结构
 
@@ -121,10 +155,18 @@ scripts/
   run-full.mjs             # 测试 → 入库 → 清理
   validate-cases.mjs       # 离线用例校验
   cleanup-codely.mjs       # 孤儿进程清理
-server/                    # 本地看板（只读 FastAPI + 原生前端）
-  api.py                   # HTTP 接口
+server/                    # 本地看板与调度（FastAPI + 原生前端）
+  api.py                   # HTTP 接口与页面路由
   ingest.py                # summary.json → SQLite
-  clean_runs.py            # 运行产物清理
+  clean_runs.py            # 运行产物清理（并行安全：只清超过 60 分钟的文件）
+  notify.py                # 飞书通知
+  devices.py               # 设备发现与别名（server/data/devices.json）
+  pool.py                  # 设备池与任务分配
+  runner.py                # 单任务执行、日志泵、取消、超时
+  executor.py              # 真实 / 假执行器
+  scheduler.py             # 调度线程与全局游戏锁
+  case_index.py            # 用例索引、编辑校验、备份
+  game_index.py            # 游戏目录与配置管理
   web/                     # 页面（无框架、无构建）
 midscene.config.ts         # 项目/节点/超时配置
 ```
