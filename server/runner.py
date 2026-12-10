@@ -70,6 +70,8 @@ class RunJob:
     runs: list[dict[str, Any]] = field(default_factory=list)
     result_snapshot: set[str] = field(default_factory=set)
     mode: str = "files"  # files | project（全选时自动切整包，复用会话）
+    # exit 2 = 环境异常（设备/模型/管道），与"有用例失败"区分开
+    failure_kind: str | None = None  # env | test
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -83,6 +85,7 @@ class RunJob:
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "exit_code": self.exit_code,
+            "failure_kind": self.failure_kind,
             "current_step": self.current_step,
             "cancel_requested": self.cancel_requested,
             "log_lines": len(self.logs),
@@ -328,9 +331,12 @@ class Runner:
             )
         except OSError as error:
             job.status = "failed"
+            job.failure_kind = "env"
             job.finished_at = time.time()
             self._publish(job, "log", {"stream": "runner", "line": f"启动失败：{error}"})
-            self._publish(job, "done", {"status": "failed", "exit_code": None})
+            self._publish(
+                job, "done", {"status": "failed", "exit_code": None, "failure_kind": "env"}
+            )
             return
 
         with self._lock:
@@ -374,11 +380,22 @@ class Runner:
                 job.status = "passed"
             else:
                 job.status = "failed"
+                # run-full 的退出码约定：2 = 环境异常，其余 = 用例失败
+                job.failure_kind = "env" if exit_code == 2 else "test"
 
         if job.status == "cancelled":
             self._finalize_cancelled(job)
 
-        self._publish(job, "done", {"status": job.status, "exit_code": exit_code, "runs": job.runs})
+        self._publish(
+            job,
+            "done",
+            {
+                "status": job.status,
+                "exit_code": exit_code,
+                "failure_kind": job.failure_kind,
+                "runs": job.runs,
+            },
+        )
 
     def _find_python(self) -> str:
         for candidate in (

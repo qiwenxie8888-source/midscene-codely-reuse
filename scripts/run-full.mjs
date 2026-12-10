@@ -102,6 +102,16 @@ function listGames() {
   return names.sort();
 }
 
+/** 本次计划跑多少个用例文件：--files 用传入数量，--game 扫该游戏套件目录。 */
+function countPlannedFiles() {
+  if (skipTest) return 0;
+  if (files.length > 0) return files.length;
+  if (!game) return 0;
+  const dir = resolve(projectRoot, 'games', game, project);
+  if (!existsSync(dir)) return 0;
+  return readdirSync(dir).filter((name) => /\.ya?ml$/i.test(name)).length;
+}
+
 // Midscene 每执行一次命令就产生一个运行目录（runId 为该目录名）。
 // 跑前记下已有目录、跑后对比新增，就能准确知道"这次产生了哪几条运行"，不用猜时间窗口。
 //
@@ -152,10 +162,11 @@ function readRunMeta(dirName, dir = RESULT_DIR) {
       status: summary.status || null,
       passed: summary.summary?.passed ?? null,
       failed: summary.summary?.failed ?? null,
+      not_run: summary.summary?.notRun ?? null,
       total: summary.summary?.total ?? null,
     };
   } catch {
-    return { run_id: dirName, status: null, passed: null, failed: null, total: null };
+    return { run_id: dirName, status: null, passed: null, failed: null, not_run: null, total: null };
   }
 }
 
@@ -329,8 +340,9 @@ async function main() {
         (available.length ? `。可用游戏：${available.join(', ')}` : '。当前还没有任何游戏');
       log('错误：' + message);
       emit({ type: 'error', message });
-      emit({ type: 'result', test: false, ingest: false, clean: false, exitCode: 1 });
-      process.exitCode = 1;
+      // 用法/配置错误：结果不可信，按环境问题处理
+      emit({ type: 'result', test: false, ingest: false, clean: false, exitCode: 2 });
+      process.exitCode = 2;
       return;
     }
 
@@ -368,6 +380,9 @@ async function main() {
   } else {
     log('跳过测试（--skip-test）');
   }
+
+  // 计划数在这里定下来：--game 模式要扫目录，--files 模式直接用传入数量
+  const plannedFiles = countPlannedFiles();
 
   // 测试失败也继续入库：失败运行恰恰是最需要被记录和分析的
   // 单文件模式下 sourcePath 只剩文件名，同名用例跨游戏时反查不出，
@@ -423,8 +438,53 @@ async function main() {
   log('入库: ' + (ingestOk ? '成功' : '失败'));
   log('清理: ' + (noClean ? '已跳过' : cleanOk ? '成功' : '失败'));
 
-  const exitCode = testOk && ingestOk && cleanOk ? 0 : 1;
-  emit({ type: 'result', test: skipTest ? 'skipped' : testOk, ingest: ingestOk, clean: noClean ? 'skipped' : cleanOk, exitCode });
+  const actualRuns = producedRuns.length;
+  const missingRuns = plannedFiles > 0 && actualRuns < plannedFiles;
+  const emptyRuns = producedRuns.filter((item) => (item.total ?? 0) === 0);
+  const hasFailed = producedRuns.some((item) => (item.failed ?? 0) > 0);
+  // 用例压根没执行（设备掉线、启动失败时常表现为 not-run）
+  const hasNotRun = producedRuns.some((item) => (item.not_run ?? 0) > 0);
+  // 测试步骤失败，却没有 failed 计数：多半是 preflight/配置错误，结果不可信
+  const failedWithoutReason = testOk === false && !hasFailed && !hasNotRun;
+
+  // 结果不可信：没跑起来 / 空用例 / 用例没执行 / 有文件漏跑 / 入库或清理失败
+  const envBroken =
+    (!skipTest && actualRuns === 0) ||
+    emptyRuns.length > 0 ||
+    hasNotRun ||
+    missingRuns ||
+    failedWithoutReason ||
+    !ingestOk ||
+    !cleanOk;
+
+  // 有真实失败时优先报 1（结果可信，内有产品/用例问题）；
+  // 否则只要结果不完整就报 2。
+  const exitCode = hasFailed ? 1 : envBroken ? 2 : 0;
+  const exitLabel = exitCode === 0 ? '全绿' : exitCode === 1 ? '用例失败' : '环境/配置异常';
+
+  log(
+    `用例数: 计划 ${plannedFiles || '-'} / 实际 ${actualRuns}${missingRuns ? ' ❌ 有文件没跑' : ''}`,
+  );
+  const notRunCount = producedRuns.reduce((sum, item) => sum + (item.not_run ?? 0), 0);
+  if (notRunCount > 0) {
+    log(`未执行: ${notRunCount} 条用例（设备或环境问题）`);
+  }
+  if (emptyRuns.length > 0) {
+    log(`空运行: ${emptyRuns.map((item) => item.run_id).join(', ')}（total=0）`);
+  }
+  log(`退出码: ${exitCode}（${exitLabel}）`);
+
+  emit({
+    type: 'result',
+    test: skipTest ? 'skipped' : testOk,
+    ingest: ingestOk,
+    clean: noClean ? 'skipped' : cleanOk,
+    plannedFiles,
+    actualRuns,
+    missingRuns,
+    emptyRuns: emptyRuns.map((item) => item.run_id),
+    exitCode,
+  });
 
   // 让 CI / 人一眼看出这轮到底成功没有
   process.exitCode = exitCode;

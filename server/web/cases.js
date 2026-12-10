@@ -722,13 +722,33 @@ async function finish(run, done) {
   if (stop) stop.disabled = true;
   card.querySelector('.run-queue').hidden = true;
 
-  const statusText =
-    done.status === 'passed' ? '通过' : done.status === 'cancelled' ? '已取消' : '失败';
-  const className = done.status === 'passed' ? 'ok' : done.status === 'cancelled' ? 'run' : 'fail';
+  // exit=2 是环境异常（设备/模型/管道），和"用例失败"分开展示
+  const envBroken = done.exit_code === 2;
+  const statusText = envBroken
+    ? '环境/配置异常'
+    : done.status === 'passed'
+      ? '通过'
+      : done.status === 'cancelled'
+        ? '已取消'
+        : '失败';
+  const className = envBroken
+    ? 'fail'
+    : done.status === 'passed'
+      ? 'ok'
+      : done.status === 'cancelled'
+        ? 'run'
+        : 'fail';
+  const badgeClass = envBroken
+    ? 'warn'
+    : done.status === 'passed'
+      ? 'ok'
+      : done.status === 'cancelled'
+        ? 'muted'
+        : 'bad';
   // 结束后抬头不能再写"正在运行"
   card.querySelector('.run-title').textContent = `已结束：${run.title}`;
   const badge = document.createElement('span');
-  badge.className = `badge ${done.status === 'passed' ? 'ok' : done.status === 'cancelled' ? 'muted' : 'bad'}`;
+  badge.className = `badge ${badgeClass}`;
   badge.textContent = statusText;
   const head = card.querySelector('.run-head');
   head.insertBefore(badge, head.querySelector('.spacer'));
