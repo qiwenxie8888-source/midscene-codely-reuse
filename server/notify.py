@@ -8,10 +8,12 @@
   python server/notify.py --test                      # 发假数据，验证 webhook 通不通
   python server/notify.py --test --dry-run            # 只打印卡片 JSON，不发送
 
-配置写在项目根目录 .env：
-  FEISHU_WEBHOOK=https://open.feishu.cn/open-apis/bot/v2/hook/xxx
-  FEISHU_SECRET=xxx        # 开了签名校验才需要
-  NOTIFY_ON=failure        # failure：有失败才发（默认）；always：每次都发
+配置来源（环境变量优先，.env 兜底）：
+  环境变量 FEISHU_WEBHOOK / FEISHU_SECRET / NOTIFY_ON
+  项目根目录 .env 里的同名配置
+
+  Jenkins 里用 Credentials（Secret text，ID 分别为 FEISHU_WEBHOOK、FEISHU_SECRET）
+  + withCredentials 注入环境变量；本地命令行写 .env 即可。
 
 退出码：0 表示已处理（包括"按配置跳过"），1 表示真正失败。
 run-full 会忽略这里的退出码，通知不能影响测试结果。
@@ -23,6 +25,7 @@ import base64
 import hashlib
 import hmac
 import json
+import os
 import re
 import sqlite3
 import sys
@@ -214,9 +217,11 @@ def main() -> int:
     args = parser.parse_args()
 
     env = load_env()
-    webhook = env.get("FEISHU_WEBHOOK", "").strip()
-    secret = env.get("FEISHU_SECRET", "").strip()
-    notify_on = env.get("NOTIFY_ON", "failure").strip().lower()
+    # 环境变量优先：Jenkins 用 withCredentials 注入，值不会落到磁盘；
+    # .env 兜底：本地命令行照常写文件即可。两者都没有就跳过通知。
+    webhook = (os.environ.get("FEISHU_WEBHOOK") or env.get("FEISHU_WEBHOOK", "")).strip()
+    secret = (os.environ.get("FEISHU_SECRET") or env.get("FEISHU_SECRET", "")).strip()
+    notify_on = (os.environ.get("NOTIFY_ON") or env.get("NOTIFY_ON", "failure")).strip().lower()
 
     if args.test:
         runs, cases = test_data()
@@ -244,7 +249,7 @@ def main() -> int:
         return 0
 
     if not webhook:
-        print("没有配置 FEISHU_WEBHOOK：在项目根目录 .env 里加一行")
+        print("没有配置 FEISHU_WEBHOOK：设置环境变量或在项目根目录 .env 里加一行")
         return 1
 
     try:

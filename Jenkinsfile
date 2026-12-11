@@ -24,22 +24,30 @@ pipeline {
   stages {
     stage('冒烟') {
       steps {
-        script {
-          // returnStatus: true —— 拿到退出码而不是直接抛异常，
-          // 这样才能把 0/1/2 映射成 绿/红/黄
-          def code = bat(returnStatus: true, script: '''
-            cd /d C:\\midscene-reuse-codely
-            set NODE_ENV=
-            node scripts\\run-full.mjs --project smoke --files games/douyin/edge-space/smoke/01-enter-game.yaml
-          ''')
+        // 飞书凭据存在 Jenkins Credentials 里（Secret text），
+        // 这里只引用 ID，值由 withCredentials 注入环境变量，日志自动脱敏。
+        // 换 Jenkins / 换群时只需要在目标 Jenkins 里建同名凭据，不用改这个文件。
+        withCredentials([
+          string(credentialsId: 'FEISHU_WEBHOOK', variable: 'FEISHU_WEBHOOK'),
+          string(credentialsId: 'FEISHU_SECRET', variable: 'FEISHU_SECRET')
+        ]) {
+          script {
+            // returnStatus: true —— 拿到退出码而不是直接抛异常，
+            // 这样才能把 0/1/2 映射成 绿/红/黄
+            def code = bat(returnStatus: true, script: '''
+              cd /d C:\\midscene-reuse-codely
+              set NODE_ENV=
+              node scripts\\run-full.mjs --project smoke --files games/douyin/edge-space/smoke/01-enter-game.yaml
+            ''')
 
-          if (code == 2) {
-            // 环境/配置异常：设备掉线、模型连不上、用例没执行
-            currentBuild.result = 'UNSTABLE'
-            echo '环境/配置异常：设备、模型或依赖问题，查看控制台日志'
-          } else if (code != 0) {
-            // 有用例失败（exit 1）
-            error("用例失败（exit=${code}）")
+            if (code == 2) {
+              // 环境/配置异常：设备掉线、模型连不上、用例没执行
+              currentBuild.result = 'UNSTABLE'
+              echo '环境/配置异常：设备、模型或依赖问题，查看控制台日志'
+            } else if (code != 0) {
+              // 有用例失败（exit 1）
+              error("用例失败（exit=${code}）")
+            }
           }
         }
       }

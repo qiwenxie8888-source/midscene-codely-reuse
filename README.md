@@ -154,13 +154,17 @@ curl -X POST http://127.0.0.1:8010/api/runs \
 
 ## 飞书通知
 
-跑完自动把结果推送飞书群（可选）。在群里添加「自定义机器人」后，把地址和密钥写进 `.env`：
+跑完自动把结果推送飞书群（可选）。配置读取顺序：**环境变量优先，`.env` 兜底**，两者都没有就跳过通知。
+
+本地命令行写项目根目录 `.env`：
 
 ```
 FEISHU_WEBHOOK=https://open.feishu.cn/open-apis/bot/v2/hook/xxx
 FEISHU_SECRET=xxx
 NOTIFY_ON=always        # always 每次都发；failure 只在失败时发
 ```
+
+Jenkins 里不要写文件，用 Credentials 注入（见下一节）。
 
 通知在 `run-full` 的最后一步执行：独立子进程、20 秒超时、异常全部吞掉，**不会影响测试结果和退出码**。
 
@@ -174,6 +178,21 @@ NOTIFY_ON=always        # always 每次都发；failure 只在失败时发
 # 只看卡片内容，不发送
 .venv/Scripts/python server/notify.py --test --dry-run
 ```
+
+### 接入你自己的飞书群
+
+代码里没有任何密钥，只约定两个名字：`FEISHU_WEBHOOK`、`FEISHU_SECRET`。克隆项目后按自己的环境提供值即可：
+
+| 场景 | 做法 |
+|---|---|
+| 本地命令行 | 复制 `.env.example` 为 `.env`，填两个值 |
+| 自己的 Jenkins | Manage Jenkins → Credentials → System → Global credentials，建两个 **Secret text**，ID 用 `FEISHU_WEBHOOK` / `FEISHU_SECRET`；`Jenkinsfile` 已用 `withCredentials` 引用，无需改代码 |
+| 不想用 Jenkins | 设系统环境变量（Windows `setx FEISHU_WEBHOOK "..."`），环境变量优先于 `.env` |
+
+- ID 大小写敏感，且是项目约定；换成别的 ID 需要同步改 `Jenkinsfile` 里的 `credentialsId`
+- Jenkins 没建凭据会直接报 `Could not find credentials` 并让构建失败（宁可失败，也不静默不发）
+- 不想收通知就不填：`notify.py` 只打印提示，`run-full` 吞掉异常，不影响测试结果
+- 建议先保留本地 `.env` 作为兜底，确认 Jenkins 注入生效后再决定是否移除
 
 ## 目录结构
 
