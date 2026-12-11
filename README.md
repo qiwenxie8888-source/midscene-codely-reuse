@@ -140,6 +140,14 @@ curl -X POST http://127.0.0.1:8010/api/runs \
 
 取消运行中的任务会连 `codely` 子进程一起杀掉（Windows 用 `taskkill /T`），不会留孤儿。
 
+## 跑完还原设备
+
+`run-full` 收尾会关闭宿主应用（抖音）并按 Home 键回到桌面，避免无人值守（Jenkins 定时、页面点运行）跑完把手机留在游戏里挂机耗电：
+
+- 包名从渠道适配器的 `defaultHostPackage` 读取；`--files` 模式会从 `games/<渠道>/<游戏>/` 路径解析渠道
+- 多设备并行时按任务注入的 `ANDROID_DEVICE_ID` 只清理对应设备
+- 纯保洁步骤：失败只打印原因，不影响测试结果与退出码
+
 ## 飞书通知
 
 跑完自动把结果推送飞书群（可选）。在群里添加「自定义机器人」后，把地址和密钥写进 `.env`：
@@ -176,9 +184,10 @@ games/<渠道>/<游戏>/
 scripts/
   games.ts                 # 游戏注册表（新增游戏在此登记）
   game-enter-node.ts       # game.enter / game.ensure 自定义 Node
-  run-full.mjs             # 测试 → 入库 → 清理
+  run-full.mjs             # 测试 → 入库 → 清理 → 设备还原
   validate-cases.mjs       # 离线用例校验
   cleanup-codely.mjs       # 孤儿进程清理
+  reset-device.mjs         # 跑完关闭宿主并回到桌面
 server/                    # 本地看板与调度（FastAPI + 原生前端）
   api.py                   # HTTP 接口与页面路由
   ingest.py                # summary.json → SQLite

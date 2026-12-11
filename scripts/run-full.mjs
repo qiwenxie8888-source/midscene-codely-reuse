@@ -1,4 +1,4 @@
-﻿// 一条命令跑完整流程：Midscene 测试 → 入库 → 清理散落产物
+﻿// 一条命令跑完整流程：Midscene 测试 → 入库 → 清理散落产物 → 设备还原
 //
 // 之所以用 Node 脚本而不是 package.json 里用 && 串命令：
 //   1. 每步都要判断成败，测试失败时仍然要入库（失败数据更要分析）
@@ -79,6 +79,7 @@ function findPython() {
 // 所以不走 pnpm，直接用 node 执行 midscene-test 的 bin 入口
 const MIDSCENE_BIN = resolve(projectRoot, 'node_modules/@midscene/test/bin/midscene-test');
 const CODELY_CLEANUP = resolve(projectRoot, 'scripts/cleanup-codely.mjs');
+const RESET_DEVICE = resolve(projectRoot, 'scripts/reset-device.mjs');
 // 传单个 YAML 时 CLI 会把配置搜索目录当成该文件所在目录，必须显式指定配置
 const CONFIG_PATH = resolve(projectRoot, 'midscene.config.ts');
 
@@ -246,6 +247,17 @@ function publishNewRuns() {
     // 目录非空或已被移除都不影响后续步骤
   }
   if (moved > 0) log(`--- 已归位 ${moved} 个运行目录`);
+}
+
+/** 本次涉及的渠道：--game 直接取前缀，--files 从 games/<渠道>/<游戏>/ 路径里解析。 */
+function collectChannels() {
+  const channels = new Set();
+  if (game) channels.add(game.split('/')[0]);
+  for (const file of files) {
+    const match = file.replace(/\\/g, '/').match(/(?:^|\/)games\/([^/]+)\//);
+    if (match) channels.add(match[1]);
+  }
+  return [...channels];
 }
 
 // 交互模式：保持原有行为（输出直接继承终端，进度条/颜色都不受影响）
@@ -420,6 +432,18 @@ async function main() {
   // 正常结束时本来就会关会话，这里兜底清理异常退出留下的孤儿
   if (!skipTest) {
     await step('收尾 清理 codely 残留', process.execPath, [CODELY_CLEANUP]);
+
+    // 无人值守（Jenkins 定时）跑完不能把手机留在游戏页面：挂机会耗电发热，
+    // 别人拿到手机也先看到游戏。失败只打印原因，不改变测试结论。
+    const channels = collectChannels();
+    if (channels.length > 0) {
+      await step('收尾 设备还原', process.execPath, [
+        RESET_DEVICE,
+        ...channels.flatMap((channel) => ['--channel', channel]),
+      ]);
+    } else {
+      log('--- 无法确定渠道，跳过设备还原');
+    }
   }
 
   // 最后才发通知：此时结果已入库、清理已结束，消息里描述的是最终状态。
