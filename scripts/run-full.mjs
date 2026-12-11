@@ -175,11 +175,14 @@ function readRunMeta(dirName, dir = RESULT_DIR) {
 // 只看本次独占的 pending 目录，并行的另一个进程写不到这里。
 function reportNewRuns(seen, file) {
   const current = listRunDirs(PENDING_DIR);
+  // 归属按"产出这条 run 的文件"解析，而不是 summary.sourcePath：
+  // 单文件模式下 sourcePath 只剩文件名，跨游戏同名时会歧义。
+  const gameKey = file ? gameFromFile(file) : game || null;
   const added = [];
   for (const dirName of current) {
     if (seen.has(dirName)) continue;
     seen.add(dirName);
-    const meta = readRunMeta(dirName, PENDING_DIR);
+    const meta = { ...readRunMeta(dirName, PENDING_DIR), gameKey };
     emit({ type: 'run', file, ...meta });
     log(
       '--- 产生运行 ' +
@@ -249,13 +252,19 @@ function publishNewRuns() {
   if (moved > 0) log(`--- 已归位 ${moved} 个运行目录`);
 }
 
-/** 本次涉及的渠道：--game 直接取前缀，--files 从 games/<渠道>/<游戏>/ 路径里解析。 */
+/** 从 --files 路径解析游戏键 games/<渠道>/<游戏>/...；解析不出返回 null，绝不猜。 */
+function gameFromFile(file) {
+  const match = file.replace(/\\/g, '/').match(/(?:^|\/)games\/([^/]+)\/([^/]+)\//);
+  return match ? `${match[1]}/${match[2]}` : null;
+}
+
+/** 本次涉及的渠道：--game 直接取前缀，--files 从游戏键里取渠道。 */
 function collectChannels() {
   const channels = new Set();
   if (game) channels.add(game.split('/')[0]);
   for (const file of files) {
-    const match = file.replace(/\\/g, '/').match(/(?:^|\/)games\/([^/]+)\//);
-    if (match) channels.add(match[1]);
+    const key = gameFromFile(file);
+    if (key) channels.add(key.split('/')[0]);
   }
   return [...channels];
 }
@@ -396,12 +405,26 @@ async function main() {
   // 计划数在这里定下来：--game 模式要扫目录，--files 模式直接用传入数量
   const plannedFiles = countPlannedFiles();
 
-  // 测试失败也继续入库：失败运行恰恰是最需要被记录和分析的
-  // 单文件模式下 sourcePath 只剩文件名，同名用例跨游戏时反查不出，
-  // 把本次的游戏和 run_id 传给 ingest 做归属兜底
+  // 测试失败也继续入库：失败运行恰恰是最需要被记录和分析的。
+  // 游戏归属按"本次产生的 run → 产出它的文件"逐条传：单文件模式下
+  // summary.sourcePath 只剩文件名，跨游戏同名文件会歧义，而 run-full
+  // 自己知道每条 run 是哪个文件跑出来的。解析不出的 run 不传映射，
+  // 继续走 ingest 的 known_games / 路径分类兜底（绝不猜）。
   const ingestArgs = [resolve(projectRoot, 'server/ingest.py')];
-  if (game && producedRuns.length > 0) {
-    ingestArgs.push('--game', game, '--runs', producedRuns.map((item) => item.run_id).join(','));
+  if (producedRuns.length > 0) {
+    const keys = [...new Set(producedRuns.map((item) => item.gameKey).filter(Boolean))];
+    const allMapped = producedRuns.every((item) => item.gameKey);
+    if (keys.length > 0 || game) {
+      ingestArgs.push(
+        '--runs',
+        producedRuns
+          .map((item) => (item.gameKey ? `${item.run_id}=${item.gameKey}` : item.run_id))
+          .join(','),
+      );
+      // 同属一个游戏时补 --game 简写，ingest 日志更直观
+      if (allMapped && keys.length === 1) ingestArgs.push('--game', keys[0]);
+      else if (game) ingestArgs.push('--game', game);
+    }
   }
   const ingestOk = await step('3/4 入库', python, ingestArgs);
 

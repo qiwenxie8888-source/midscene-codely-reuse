@@ -64,6 +64,12 @@ def game_label(game_key: str) -> str:
     return match.group(1) if match else (game or game_key)
 
 
+def run_games(run: dict) -> str:
+    """一条运行可能覆盖多个游戏（混跑），用中文名顿号连接；没有归属就显示 -。"""
+    keys = [item for item in (run.get("games") or "").split(",") if item]
+    return "、".join(game_label(key) for key in keys) if keys else "-"
+
+
 def human_ms(value: int | None) -> str:
     if not value:
         return "-"
@@ -118,7 +124,7 @@ def build_card(runs: list[dict], cases: list[dict]) -> dict:
     })
 
     if len(runs) > 1:
-        lines = [f"- {r['run_id']}　{r.get('status')}　通过 {r.get('passed') or 0}/{r.get('total') or 0}"
+        lines = [f"- {r['run_id']}　{run_games(r)}　{r.get('status')}　通过 {r.get('passed') or 0}/{r.get('total') or 0}"
                  for r in runs]
         elements.append({"tag": "hr"})
         elements.append({"tag": "div", "text": {"tag": "lark_md", "content": "**运行明细**\n" + "\n".join(lines)}})
